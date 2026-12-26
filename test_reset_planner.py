@@ -30,8 +30,8 @@ class ResetPlannerTests(unittest.TestCase):
             notice = planner.fetch_notice(utc("2026-12-26T10:00"))
             self.assertIsNone(planner.fetch_notice(self.deadline))
         self.assertEqual(notice[1], self.deadline)
-        self.assertEqual(planner.target(notice, 6, self.posted, (50, self.deadline + 3600, False)),
-                         utc("2026-12-26T18:00"))
+        self.assertEqual(planner.plan(notice, 6, self.posted, (50, self.deadline + 3600, False)),
+                         (utc("2026-12-26T18:00"), "goal"))
 
     def test_clocks_and_intervals(self):
         for text, expected in [
@@ -97,12 +97,20 @@ class ResetPlannerTests(unittest.TestCase):
 
     def test_unusable_forecast(self):
         notice = ["", self.deadline]
-        for week in (None, (0, self.deadline + 30, False), (10, self.deadline - 30, False)):
-            self.assertIsNone(planner.target(notice, 6, self.posted, week))
-        self.assertIsNone(planner.target(notice, 6, self.deadline, (40, self.deadline + 30, False)))
+        for week in (None, (0, self.deadline + 30, False), (10, self.posted - 30, False)):
+            self.assertEqual(planner.plan(notice, 6, self.posted, week), (None, None))
         self.assertFalse(planner.valid_notice(["https://example.org", self.deadline]))
         self.assertFalse(planner.valid_notice(["", "bad"]))
         self.assertTrue(planner.valid_notice(notice))
+
+    def test_weekly_target_and_fallback(self):
+        week = (40, self.deadline, False)
+        target = (self.deadline - 21600, "weekly_goal")
+        for notice in (None, ["", self.posted - 1], ["", self.deadline + 300]):
+            self.assertEqual(planner.plan(notice, 6, self.posted, week), target)
+        self.assertEqual(planner.plan(["", self.deadline - 10], 6, self.posted, week),
+                         (target[0] - 10, "custom"))
+        self.assertEqual(planner.plan(None, 6, self.posted, (100, self.deadline, True)), (None, None))
 
 
 if __name__ == "__main__":

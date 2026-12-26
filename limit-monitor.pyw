@@ -20,11 +20,11 @@ from time import perf_counter
 
 import reset_planner as planner
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
 SETTINGS = os.path.join(HERE, "settings.json")
 TITLE = "GPT 한도 모니터"
 DEFAULTS = {"interval_min": 3, "theme": "auto", "lang": "auto", "topmost": True, "folded": False,
-            "weekly_only": None, "follow": False, "margin": 6, "notice": None, "ignored": "",
+            "weekly_only": True, "follow": True, "margin": 6, "notice": None, "ignored": "",
             "week_only": False,   # 5시간 한도가 없는 계정(Pro 등)인가. 읽을 때마다 알아서 바뀌고, 다음에 켤 때 처음부터 한 줄로 뜨게 적어 둔다
             "pos": None}   # pos: [모니터 영역 넷, 가까운 모서리, 그 모서리에서 떨어진 거리 둘(배율 100% 기준)]
 INTERVALS = (1, 3, 5, 10, 30)
@@ -90,6 +90,11 @@ TEXT = {
     "forecast": ("예고 시각 {} · 미확정", "Forecast {} · unconfirmed"),
     "goal": ("티보 목표", "Tibo goal"), "past": ("목표 지남", "Past goal"),
     "custom": ("직접 설정", "Manual"),
+    "weekly_goal": ("주간 목표", "Week goal"),
+    "usage": ("주간 사용 {:.1f}% · 잔여 {:.1f}%", "Used {:.1f}% · Left {:.1f}%"),
+    "weekly_reset": ("주간 초기화 {}", "Weekly reset {}"),
+    "weekly_plan": ("주간 소진 목표 {}", "Weekly target {}"),
+    "week_cap": ("사용 {:.0f}% · {} 초기화", "Used {:.0f}% · Resets {}"),
     # 실패 이유
     "err_app": ("Codex 앱을 찾지 못함", "Codex app not found"),
     "err_codex": ("Codex가 답하지 않음", "No response from Codex"),
@@ -277,6 +282,10 @@ def make_view(data, read_at, now, stale, failed=False, lang="ko"):
             out.append(item(name, "stale", num, t, u, cap("old", clock(read_at, lang))))
         elif t is None:
             out.append(item(name, s, num, t, u, cap("idle", duration(mins * 60, lang))))
+        elif mins == 10080:
+            stamp = time.strftime("%m/%d %H:%M", time.localtime(data[mins][1]))
+            out.append(item(name, s, None if s == "zero" else num, t, u,
+                            [(tr(lang, "week_cap").format(100 - u, stamp), False)]))
         else:
             out.append(item(name, s, None if s == "zero" else num, t, u, cap("reset", duration(rest, lang))))
     return out
@@ -549,7 +558,7 @@ class App:
 
     def layout(self, now):
         week = (self.data or {}).get(10080)
-        self.goal = planner.target(self.set["notice"], self.set["margin"], now, week)
+        self.goal, self.goal_kind = planner.plan(self.set["notice"], self.set["margin"], now, week)
         extra = round(22 * self.s) if self.goal is not None else 0
         self.m["h"], self.m["f_h"] = (height + extra for height in self.base_heights)
 
@@ -749,6 +758,13 @@ class App:
         self.menu_open, do, s, t = True, lambda f, *a: (f, a), self.set, self.t
         pick = lambda key, v, label: (label, do(self.apply, key, v), s[key] == v)
         items = [(t("read_at").format(clock(self.read_at, self.lang())) if self.read_at else t("never"), None, False)]
+        week = (self.data or {}).get(10080)
+        if week:
+            left, reset, idle = week
+            items.append((t("usage").format(100 - left, left), None, False))
+            if not idle:
+                for key, stamp in (("weekly_reset", reset), ("weekly_plan", reset - s["margin"] * 3600)):
+                    items.append((t(key).format(time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp))), None, False))
         if self.error:
             why = t(self.error) if self.error.startswith("err_") else self.error   # Codex가 보낸 글은 그대로 보인다
             items.append((t("error").format(why), None, False))
@@ -998,8 +1014,8 @@ class App:
             self.frame(w, h)
 
     def goal_text(self, now):
-        label = self.t("goal" if self.set["notice"][0] else "custom")
-        if self.set["notice"][0] and (self.archive_error or not self.checked):
+        label = self.t(self.goal_kind)
+        if self.goal_kind == "goal" and (self.archive_error or not self.checked):
             label += "?"
         label += time.strftime(" %m/%d %H:%M", time.localtime(self.goal))
         seconds = self.goal - now
@@ -1155,5 +1171,29 @@ def main():
     del mutex
 
 
+def check_installation(online):
+    """점검 결과는 종료 코드로만 반환하고 계정 정보나 잔량을 기록하지 않는다."""
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        root.destroy()
+        if not online:
+            return 0
+        week = read_limits().get(10080)
+        if not week:
+            return 2
+    except Exception:
+        return 1
+    try:
+        now = time.time()
+        notice = planner.fetch_notice(now)
+        planner.plan(notice, 6, now, week)
+        return 0
+    except Exception:
+        return 3
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] in (["--check"], ["--check-online"]):
+        sys.exit(check_installation(sys.argv[1] == "--check-online"))
     main()

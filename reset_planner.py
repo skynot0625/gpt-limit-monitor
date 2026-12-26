@@ -122,8 +122,12 @@ def valid_notice(v):
             and type(v[1]) is int and 0 < v[1] < 4102444800)
 
 
-def target(notice, hours, now, week):
-    """정기 초기화가 먼저 오거나 쓸 잔량이 없으면 별도 목표가 필요 없다."""
-    if not notice or not week or week[0] <= 0 or not now < notice[1] < week[1]:
-        return None
-    return notice[1] - hours * 3600
+def plan(notice, hours, now, week):
+    """잔량이 있으면 정기 초기화와 유효한 예고 중 빠른 시각을 사용한다."""
+    if not week or week[0] <= 0 or (not week[2] and week[1] <= now):
+        return None, None
+    if notice and now < notice[1] and (week[2] or notice[1] < week[1]):
+        return notice[1] - hours * 3600, "goal" if notice[0] else "custom"
+    if not week[2]:
+        return week[1] - hours * 3600, "weekly_goal"
+    return None, None

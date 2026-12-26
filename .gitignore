@@ -9,3 +9,8 @@ docs/design/
 # 파이썬
 __pycache__/
 *.pyc
+
+.test-install/
+GPT-Limit-Monitor.exe
+*.zip
+*.zip.sha256
