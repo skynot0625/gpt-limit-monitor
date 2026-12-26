@@ -1,10 +1,16 @@
 """공개 예고로 소진 목표를 계산한다. 실제 잔량과 정기 초기화 시각은 건드리지 않는다."""
+import html
+import json
+import os
 import re
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
 FEED = "https://raw.githubusercontent.com/PengZoneLab/thsottiaux-Tibo-x-monitor/master/latest.md"
 PROFILE = "https://x.com/thsottiaux"
+OEMBED = "https://publish.twitter.com/oembed"
+SEARCH = "https://api.x.com/2/tweets/search/recent"
 POLL_SEC = 15 * 60
 MARGINS = (1, 3, 6, 12)
 ZONES = {"pst": -8, "pdt": -7, "utc": 0, "gmt": 0}
@@ -36,33 +42,78 @@ def parse_deadline(text, posted):
                 return int(dt.timestamp())
 
 
-def parse_feed(markdown, now):
-    # 본인 글에 딸린 인용문, 답글의 원글과 링크는 읽지 않는다.
-    if not re.search(r"(?m)^\*\*Scan time\*\*:|^# Latest Scan", markdown):
-        raise ValueError("Unknown archive format")
-    latest = None
-    for block in re.split(r"(?m)^\*\*Time\*\*:", markdown)[1:]:
-        body = re.search(r"(?m)^\*\*(?:Content|His words)\*\*:\s*(.+)", block)
-        link = re.search(r"(?m)^\*\*Link\*\*: https://x\.com/thsottiaux/status/([0-9]{19})\s*$", block)
-        if not body or not link:
-            continue
-        # X Snowflake의 상위 비트가 게시 시각이다. 스캔 날짜로 '내일'을 계산하면 매일 밀린다.
-        post = link[1]
-        posted = ((int(post) >> 22) + 1288834974657) // 1000
-        if not now - 48 * 3600 <= posted <= now:
-            continue
-        deadline = parse_deadline(body[1], posted)
-        if deadline and deadline > now and (latest is None or post > latest[0]):
-            latest = [post, deadline]
-    return latest
+def posted_at(post):
+    # X Snowflake의 상위 비트가 게시 시각이다. 조회 날짜로 '내일'을 계산하면 매일 밀린다.
+    return ((int(post) >> 22) + 1288834974657) // 1000
 
 
-def fetch_notice(now):
-    with urllib.request.urlopen(FEED, timeout=10) as response:
-        raw = response.read(128 * 1024 + 1)
-    if len(raw) > 128 * 1024:
-        raise ValueError("Archive too large")
-    return parse_feed(raw.decode("utf-8"), now)
+def read_url(url, headers=None):
+    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+    for key, value in (headers or {}).items():
+        req.add_unredirected_header(key, value)
+    with urllib.request.urlopen(req, timeout=8) as response:
+        raw = response.read(256 * 1024 + 1)
+    if len(raw) > 256 * 1024:
+        raise ValueError("Response too large")
+    return raw.decode("utf-8")
+
+
+def candidate_ids(markdown, now):
+    # 공개 기록은 주소를 찾는 데만 쓴다. 인용글과 답글의 원글은 제외한다.
+    links = re.findall(r"(?m)^\*\*Link\*\*: https://x\.com/thsottiaux/status/([0-9]{19})\s*$", markdown)
+    if not links:
+        raise ValueError("No post links in archive")
+    return sorted({p for p in links if posted_at(p) <= now}, reverse=True)[:6]
+
+
+def x_text(post):
+    url = PROFILE + "/status/" + post
+    query = urllib.parse.urlencode({"url": url, "omit_script": "true", "hide_thread": "true"})
+    data = json.loads(read_url(OEMBED + "?" + query))
+    if data.get("author_url") != PROFILE or data.get("url") != url:
+        raise ValueError("Post or author mismatch")
+    body = re.search(r"<p\b[^>]*>(.*?)</p>", data["html"], re.S)
+    if not body:
+        raise ValueError("No post text")
+    return html.unescape(re.sub(r"<[^>]*>", " ", body[1]))
+
+
+def search_x(token):
+    # 전용 환경 변수를 명시한 경우에만 과금 가능한 X 검색 API를 사용한다.
+    params = {"query": "from:thsottiaux reset -is:retweet", "max_results": 10, "sort_order": "recency"}
+    data = json.loads(read_url(SEARCH + "?" + urllib.parse.urlencode(params),
+                               {"Authorization": "Bearer " + token}))
+    if data.get("errors") or "meta" not in data:
+        raise ValueError("X search incomplete")
+    return {p["id"]: p["text"] for p in data.get("data", []) if re.fullmatch(r"[0-9]{19}", p["id"])}
+
+
+def fetch_notice(now, current=None):
+    token = os.environ.get("GPT_LIMIT_MONITOR_X_BEARER_TOKEN")
+    if token:
+        posts = search_x(token)
+    else:
+        ids = candidate_ids(read_url(FEED), now)
+        # 최근 글과 48시간 이내의 후보를 X에서 직접 읽는다. 오래된 목록도 최신 글은 다시 확인한다.
+        if not ids:
+            raise ValueError("No past posts")
+        posts = {p: None for p in ids if p == ids[0] or posted_at(p) >= now - 48 * 3600}
+    if current and current[0] and current[1] > now:
+        posts.setdefault(current[0], None)
+    error = None
+    for post in sorted(posts, reverse=True):
+        try:
+            text = posts[post] if posts[post] is not None else x_text(post)
+        except (OSError, ValueError, KeyError) as exc:
+            error = exc
+            continue
+        posted = posted_at(post)
+        if now - 48 * 3600 <= posted <= now:
+            deadline = parse_deadline(text, posted)
+            if deadline and deadline > now:
+                return [post, deadline]
+    if error:
+        raise error
 
 
 def valid_notice(v):

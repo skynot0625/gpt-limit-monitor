@@ -25,6 +25,7 @@ SETTINGS = os.path.join(HERE, "settings.json")
 TITLE = "GPT 한도 모니터"
 DEFAULTS = {"interval_min": 3, "theme": "auto", "lang": "auto", "topmost": True, "folded": False,
             "weekly_only": None, "follow": False, "margin": 6, "notice": None, "ignored": "",
+            "week_only": False,   # 5시간 한도가 없는 계정(Pro 등)인가. 읽을 때마다 알아서 바뀌고, 다음에 켤 때 처음부터 한 줄로 뜨게 적어 둔다
             "pos": None}   # pos: [모니터 영역 넷, 가까운 모서리, 그 모서리에서 떨어진 거리 둘(배율 100% 기준)]
 INTERVALS = (1, 3, 5, 10, 30)
 RETRY_SEC = 60        # 읽기에 실패했을 때 다시 읽기까지. 실패가 이어지면 두 배씩 늘려
@@ -75,9 +76,10 @@ TEXT = {
     "topmost": ("항상 위에 두기", "Always on top"), "quit": ("끝내기", "Quit"),
     "weekly_only": ("주간만 표시", "Weekly only"),
     "tibo": ("티보 리셋 예고", "Tibo reset forecast"),
-    "follow": ("X 공개 기록 확인 (비공식 · GitHub)", "Check public X archive (unofficial · GitHub)"),
-    "unavailable": ("공개 기록 확인 실패", "Archive unavailable"),
-    "checked": ("마지막 확인 {}", "Last checked {}"),
+    "follow": ("새로 읽을 때마다 X 원문 확인", "Check posts on X on every refresh"),
+    "unavailable": ("X 확인 실패 · 기존 목표는 이전 값", "X unavailable · previous target retained"),
+    "checked": ("X 원문 확인 {}", "Checked X {}"),
+    "checking": ("X 확인 중…", "Checking X…"),
     "source": ("X에서 원문 보기", "Open post on X"),
     "profile": ("X에서 티보 보기", "Open Tibo on X"),
     "manual": ("예고 시각 직접 입력…", "Enter forecast time…"),
@@ -166,7 +168,7 @@ def find_codex():
 
 
 def read_limits():
-    """{300: (남은 양 %, 초기화 시각, 시작 전인가), 10080: (...)}"""
+    """{300: (남은 양 %, 초기화 시각, 시작 전인가), 10080: (...)}. 없는 한도는 빠지고, 읽지 못한 한도는 None"""
     global _exe
     if not _exe or not os.path.isfile(_exe):
         _exe = find_codex()
@@ -223,14 +225,19 @@ def ask(exe, timeout=25):
 def parse_limits(result, now):
     limits, out = result.get("rateLimits") or {}, {}
     for w in (limits.get("primary"), limits.get("secondary")):
+        if not w:                                    # 그 한도가 없는 계정
+            continue
+        mins = None
         try:
-            mins, left, reset = int(w["windowDurationMins"]), 100 - float(w["usedPercent"]), float(w["resetsAt"])
+            mins = int(w["windowDurationMins"])
+            left, reset = 100 - float(w["usedPercent"]), float(w["resetsAt"])
         except (TypeError, KeyError, ValueError):
+            out[mins] = None                         # 있기는 한데 읽지 못했다. 없는 것과 구별한다
             continue
         left = min(100., max(0., left))
         # 하나도 안 썼고 초기화 시각이 "지금부터 꼭 한 창 뒤"면 아직 시계가 돌지 않는 것이다
         out[mins] = (left, reset, left >= 100 and reset - now >= mins * 60 - 90)
-    if not out:
+    if not any(out.values()):
         raise ReadError("err_empty")
     return out
 
@@ -250,7 +257,7 @@ def make_view(data, read_at, now, stale, failed=False, lang="ko"):
         return [item(tr(lang, n), "stale", "–", None, 0, cap("failed" if failed else "reading")) for n, _ in LIMITS]
     vals = []
     for _, mins in LIMITS:
-        if mins not in data:
+        if not data.get(mins):
             vals.append(None)
             continue
         left, reset, idle = data[mins]
@@ -423,7 +430,7 @@ def load_settings(path):
           "margin": lambda v: type(v) is int and v in planner.MARGINS, "notice": planner.valid_notice,
           "ignored": lambda v: isinstance(v, str) and len(v) == 19 and v.isascii() and v.isdigit(),
           "lang": lambda v: v in ["auto"] + [k for k, _ in LANGS],
-          "topmost": lambda v: type(v) is bool, "folded": lambda v: type(v) is bool,
+          "topmost": lambda v: type(v) is bool, "folded": lambda v: type(v) is bool, "week_only": lambda v: type(v) is bool,
           "pos": lambda v: isinstance(v, list) and len(v) == 7 and v[4] in ("nw", "ne", "sw", "se")
           and all(type(n) in (int, float) and abs(n) < 1e6 for n in v[:4] + v[5:])}
     s.update({k: raw[k] for k, f in ok.items() if k in raw and f(raw[k])})
@@ -504,13 +511,22 @@ class App:
     def t(self, key):
         return tr(self.lang(), key)
 
+    @property
+    def weekly(self):
+        override = self.set["weekly_only"]
+        return self.set["week_only"] if override is None else override
+
     def rescale(self):
-        """모니터 배율과 언어에 맞춰 치수와 글꼴을 다시 만든다. 바뀐 것이 없으면 False."""
-        s, lang = made = self.fixed_scale or (user32.GetDpiForWindow(self.hwnd) or 96) / 96, self.lang()
+        """모니터 배율과 언어, 줄 수에 맞춰 치수와 글꼴을 다시 만든다. 바뀐 것이 없으면 False."""
+        s, lang, one = made = self.fixed_scale or (user32.GetDpiForWindow(self.hwnd) or 96) / 96, self.lang(), self.weekly
         if made == getattr(self, "made", None):
             return False
         self.s, self.made = s, made
-        self.m = {k: max(1, round(v * s)) for k, v in G.items()}
+        self.m = m = {k: max(1, round(v * s)) for k, v in G.items()}
+        if one:                                      # 한 줄만큼 낮춘다
+            m["h"] -= m["head"] + m["head_bar"] + m["bar"] + m["bar_cap"] + m["cap"] + m["sep"]
+            m["f_h"] -= m["f_row"] + m["f_gap"]
+        self.base_heights = m["h"], m["f_h"]
         self.layout(time.time())
         fam = set(tkfont.families(self.root))
         if {"Pretendard", "Pretendard Medium", "Pretendard SemiBold"} <= fam:
@@ -533,13 +549,9 @@ class App:
 
     def layout(self, now):
         week = (self.data or {}).get(10080)
-        self.weekly = self.set["weekly_only"]
-        if self.weekly is None:
-            self.weekly = bool(week and 300 not in self.data)
         self.goal = planner.target(self.set["notice"], self.set["margin"], now, week)
-        extra = 22 if self.goal is not None else 0
-        self.m["h"] = round(((90 if self.weekly else G["h"]) + extra) * self.s)
-        self.m["f_h"] = round(((36 if self.weekly else G["f_h"]) + extra) * self.s)
+        extra = round(22 * self.s) if self.goal is not None else 0
+        self.m["h"], self.m["f_h"] = (height + extra for height in self.base_heights)
 
     def size(self):
         return (self.m["f_w"], self.m["f_h"]) if self.set["folded"] else (self.m["w"], self.m["h"])
@@ -743,7 +755,9 @@ class App:
         notice = s["notice"]
         sub = [(t("follow"), do(self.apply, "follow", not s["follow"]), s["follow"])]
         if s["follow"]:
-            if self.archive_error:
+            if self.checking:
+                sub.append((t("checking"), None, False))
+            elif self.archive_error:
                 sub.append((t("unavailable"), None, False))
             elif self.checked:
                 sub.append((t("checked").format(clock(self.checked, self.lang())), None, False))
@@ -757,7 +771,7 @@ class App:
                 (t("manual"), do(self.enter_notice), False)]
         if notice:
             sub.append((t("clear"), do(self.dismiss_notice), False))
-        items += [(t("refresh"), do(self.refresh), False),
+        items += [(t("refresh"), do(self.start_read), False),
                   (t("unfold" if s["folded"] else "fold"), do(self.toggle), False), None,
                   (t("weekly_only"), do(self.apply, "weekly_only", not self.weekly), self.weekly),
                   (t("tibo"), sub, False),
@@ -797,7 +811,8 @@ class App:
         if self.read_at:
             self.next_read = min(self.next_read, self.read_at + self.set["interval_min"] * 60)
         self.save()
-        self.rescale()                               # 언어가 바뀌면 글꼴도 바뀔 수 있다
+        if self.rescale() and not self.drag:
+            self.settle()
         self.draw()
 
     # ── 티보 예고: 한도 읽기와 독립적으로 동작한다 ──
@@ -825,19 +840,15 @@ class App:
             self.set["ignored"] = notice[0]
         self.apply("notice", None)
 
-    def refresh(self):
-        self.start_read()
-        self.check_archive()
-
     def check_archive(self):
         if not self.set["follow"] or self.checking:
             return
         self.checking = True
         self.next_check = time.time() + planner.POLL_SEC
 
-        def work():
+        def work(current=self.set["notice"]):
             try:
-                self.notices.put((planner.fetch_notice(time.time()), False))
+                self.notices.put((planner.fetch_notice(time.time(), current), False))
             except Exception:
                 self.notices.put((None, True))
         threading.Thread(target=work, daemon=True).start()
@@ -851,13 +862,20 @@ class App:
             return
         self.checking, self.checked = False, time.time()
         current = self.set["notice"]
-        if (self.set["follow"] and notice and notice[1] > self.checked
+        if not self.set["follow"]:
+            return
+        if (notice and notice[1] > self.checked
                 and notice[0] > self.set["ignored"]
-                and (not current or (current[0] and notice[0] > current[0]))):
+                and (not current or (current[0] and notice[0] >= current[0])) and notice != current):
             self.apply("notice", notice)
+        elif not self.archive_error and not notice and current and current[0]:
+            self.apply("notice", None)
+        else:
+            self.draw()
 
     # ── 읽기 ──
     def start_read(self):
+        self.check_archive()
         if self.reading:
             return
         self.reading, self.job, self.began = True, self.job + 1, time.monotonic()
@@ -890,17 +908,32 @@ class App:
                 self.dismiss_notice()                 # 잔량이 이미 회복됐다
             self.data, self.read_at, self.fails, self.clock_back = data, now, 0, False
             # 그 전에 초기화되는 한도가 있으면 초기화 직후에, 이미 지난 초기화 시각이 왔으면 곧 다시 읽는다
-            soon = [r + 3 if r + 3 > now else now + RETRY_SEC for _, r, idle in data.values() if not idle]
+            soon = [v[1] + 3 if v[1] + 3 > now else now + RETRY_SEC for v in data.values() if v and not v[2]]
             self.next_read = min([now + self.set["interval_min"] * 60] + soon)
+            self.set_rows(set(data) == {LIMITS[1][1]})
         else:
             self.fails += 1
             self.next_read = now + min(RETRY_MAX, RETRY_SEC * 2 ** min(self.fails - 1, 9))
         self.draw()
 
+    def set_rows(self, week_only):
+        """5시간 한도가 없으면 주간 한 줄만 보인다. 창은 붙어 있는 모서리를 지키며 낮아지거나 높아진다."""
+        if week_only == self.set["week_only"]:
+            return
+        self.go = None                               # 접고 펴는 중이었으면 끝난 모습으로 간다
+        self.set["week_only"] = week_only
+        self.rescale()
+        self.draw()
+        if self.drag:                                # 끄는 중에는 기억한 자리로 돌아가지 않는다
+            self.place(self.x, self.y)
+        else:
+            self.settle()
+        self.save()
+
     def stale(self, now):
         if self.data is None or self.clock_back:
             return True
-        passed = any(not idle and now > r + RESET_GRACE for _, r, idle in self.data.values())
+        passed = any(v and not v[2] and now > v[1] + RESET_GRACE for v in self.data.values())
         return passed or now > self.read_at + self.set["interval_min"] * 60 + GRACE_SEC
 
     def tick(self):
@@ -966,6 +999,8 @@ class App:
 
     def goal_text(self, now):
         label = self.t("goal" if self.set["notice"][0] else "custom")
+        if self.set["notice"][0] and (self.archive_error or not self.checked):
+            label += "?"
         label += time.strftime(" %m/%d %H:%M", time.localtime(self.goal))
         seconds = self.goal - now
         if seconds <= 0:

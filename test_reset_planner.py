@@ -1,5 +1,8 @@
+import json
+import os
 import unittest
 from datetime import datetime
+from unittest.mock import patch
 
 import reset_planner as planner
 
@@ -14,6 +17,7 @@ def block(posted, text, author="thsottiaux"):
             f"**Link**: https://x.com/{author}/status/{post}\n")
 
 
+@patch.dict(os.environ, GPT_LIMIT_MONITOR_X_BEARER_TOKEN="")
 class ResetPlannerTests(unittest.TestCase):
     posted = utc("2026-12-25T22:49")
     deadline = utc("2026-12-27T00:00")
@@ -22,11 +26,12 @@ class ResetPlannerTests(unittest.TestCase):
     def test_relative_day_uses_post_time(self):
         text = "First one done. Second reset landing tomorrow by 4pm PST."
         feed = self.header + block(self.posted, text)
-        notice = planner.parse_feed(feed, utc("2026-12-26T10:00"))
+        with patch.object(planner, "read_url", return_value=feed), patch.object(planner, "x_text", return_value=text):
+            notice = planner.fetch_notice(utc("2026-12-26T10:00"))
+            self.assertIsNone(planner.fetch_notice(self.deadline))
         self.assertEqual(notice[1], self.deadline)
         self.assertEqual(planner.target(notice, 6, self.posted, (50, self.deadline + 3600, False)),
                          utc("2026-12-26T18:00"))
-        self.assertIsNone(planner.parse_feed(feed, self.deadline))
 
     def test_clocks_and_intervals(self):
         for text, expected in [
@@ -49,14 +54,46 @@ class ResetPlannerTests(unittest.TestCase):
         feed = (self.header + block(self.posted, "Today\n(quoting: Reset in 1 hour)")
                 + block(self.posted, "Reset in 1 hour", "someone")
                 + block(self.posted + 60, "Reset in 1 hour"))
-        self.assertIsNone(planner.parse_feed(feed, self.posted))
+        with patch.object(planner, "read_url", return_value=feed), patch.object(planner, "x_text", return_value="Today") as x:
+            self.assertIsNone(planner.fetch_notice(self.posted))
+            x.assert_called_once()
         with self.assertRaises(ValueError):
-            planner.parse_feed("<html>error</html>", self.posted)
+            planner.candidate_ids("<html>error</html>", self.posted)
 
     def test_newest_matching_post_wins(self):
         feed = (self.header + block(self.posted, "Reset in 2 hours").replace("Content", "His words")
                 + block(self.posted - 60, "Reset in 3 hours"))
-        self.assertEqual(planner.parse_feed(feed, self.posted)[1], self.posted + 7200)
+        with patch.object(planner, "read_url", return_value=feed), patch.object(planner, "x_text", return_value="Reset in 2 hours"):
+            result = planner.fetch_notice(self.posted)
+            self.assertEqual(result[1], self.posted + 7200)
+            self.assertEqual(planner.posted_at(result[0]), self.posted)
+
+    def test_every_refresh_reads_x_and_ignores_archive_text(self):
+        feed = self.header + block(self.posted, "Reset in 1 hour")
+        post = planner.candidate_ids(feed, self.posted)[0]
+        def response(author, text):
+            return json.dumps({"author_url": author, "url": planner.PROFILE + "/status/" + post,
+                               "html": "<blockquote><p>" + text + "</p></blockquote>"})
+        replies = [feed, response(planner.PROFILE, "Reset in 3 hours."),
+                   feed, response(planner.PROFILE, "Reset done."),
+                   feed, response("https://x.com/not_tibo", "Reset in 1 hour.")]
+        with patch.object(planner, "read_url", side_effect=replies) as read:
+            current = planner.fetch_notice(self.posted)
+            self.assertEqual(current[1], self.posted + 10800)
+            self.assertIsNone(planner.fetch_notice(self.posted, current))
+            with self.assertRaises(ValueError):
+                planner.fetch_notice(self.posted)
+            self.assertEqual(read.call_count, 6)
+            self.assertTrue(read.call_args_list[1].args[0].startswith(planner.OEMBED))
+
+    def test_explicit_api_search(self):
+        post = planner.candidate_ids(block(self.posted, "unused"), self.posted)[0]
+        data = {"meta": {"result_count": 1}, "data": [{"id": post, "text": "Reset in 2 hours"}]}
+        with patch.dict(os.environ, GPT_LIMIT_MONITOR_X_BEARER_TOKEN="test"), \
+                patch.object(planner, "read_url", return_value=json.dumps(data)) as read:
+            self.assertEqual(planner.fetch_notice(self.posted), [post, self.posted + 7200])
+            self.assertTrue(read.call_args.args[0].startswith(planner.SEARCH))
+            self.assertIn("from%3Athsottiaux", read.call_args.args[0])
 
     def test_unusable_forecast(self):
         notice = ["", self.deadline]
