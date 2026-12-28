@@ -11,7 +11,8 @@ FEED = "https://raw.githubusercontent.com/PengZoneLab/thsottiaux-Tibo-x-monitor/
 PROFILE = "https://x.com/thsottiaux"
 OEMBED = "https://publish.twitter.com/oembed"
 SEARCH = "https://api.x.com/2/tweets/search/recent"
-POLL_SEC = 15 * 60
+KST = timezone(timedelta(hours=9))
+RETRY_SEC = 15 * 60
 MARGINS = (1, 3, 6, 12)
 ZONES = {"pst": -8, "pdt": -7, "utc": 0, "gmt": 0}
 RESET = r"(?:the |second |next |another )?(?:(?:codex|usage|rate|weekly) )?(?:limits? )?resets?"
@@ -19,12 +20,30 @@ VERB = r"(?: (?:lands?|landing|will land|coming|will happen|will be applied))?"
 AT = re.compile(RESET + VERB + r" (tomorrow |today )?(?:by|before|at) "
                 r"(1[0-2]|0?[1-9])(?::([0-5]\d))? *(am|pm) +(pst|pdt|utc|gmt)( today| tomorrow)?$")
 WITHIN = re.compile(RESET + VERB + r" (?:within|in) (?:the next )?(\d{1,2}) (hours?|hrs?|minutes?|mins?)$")
+FOLLOW_UP = re.compile(r"(today|tomorrow) there(?: is|'s) another (one|reset)(?: to celebrate the holidays)?")
+
+
+def next_check(last_success):
+    """마지막 조회 이후 첫 한국 시간 06시 또는 18시. 미조회 시 바로 확인한다."""
+    if not last_success:
+        return 0
+    local = datetime.fromtimestamp(last_success, KST)
+    morning = local.replace(hour=6, minute=0, second=0, microsecond=0)
+    slot = 0 if local.hour < 6 else 12 if local.hour < 18 else 24
+    return int((morning + timedelta(hours=slot)).timestamp())
 
 
 def parse_deadline(text, posted):
     """시각이 분명한 짧은 예고만 처리한다. 날짜는 글을 쓴 시점의 해당 시간대 기준."""
-    for sentence in re.split(r"[.!\n]", text.lower()):
-        sentence = " ".join(sentence.split())
+    sentences = [" ".join(s.split()) for s in re.split(r"[.!\n]+", text.lower()) if s.strip()]
+    for i, sentence in enumerate(sentences):
+        # 앞 문장의 날짜와 바로 이어지는 시각을 결합한다. 'one'은 리셋 문맥에서만 인정한다.
+        if i and sentence.startswith(("lands ", "will land ")):
+            context = FOLLOW_UP.fullmatch(sentences[i - 1])
+            if context and (context[2] == "reset" or
+                            (i >= 2 and re.search(r"\bresets?\b", sentences[i - 2]))):
+                timing = sentence.removeprefix("lands ").removeprefix("will land ")
+                sentence = f"reset {context[1]} {timing}"
         m = WITHIN.fullmatch(sentence)
         if m:
             seconds = int(m[1]) * (3600 if m[2].startswith("h") else 60)
@@ -58,12 +77,12 @@ def read_url(url, headers=None):
     return raw.decode("utf-8")
 
 
-def candidate_ids(markdown, now):
+def candidate_ids(markdown, now, limit=6):
     # 공개 기록은 주소를 찾는 데만 쓴다. 인용글과 답글의 원글은 제외한다.
     links = re.findall(r"(?m)^\*\*Link\*\*: https://x\.com/thsottiaux/status/([0-9]{19})\s*$", markdown)
     if not links:
         raise ValueError("No post links in archive")
-    return sorted({p for p in links if posted_at(p) <= now}, reverse=True)[:6]
+    return sorted({p for p in links if posted_at(p) <= now}, reverse=True)[:limit]
 
 
 def x_text(post):
@@ -93,7 +112,16 @@ def fetch_notice(now, current=None):
     if token:
         posts = search_x(token)
     else:
-        ids = candidate_ids(read_url(FEED), now)
+        feed = read_url(FEED)
+        # 최신 목록에서 밀려난 글도 찾되, 공개 기록의 본문이나 임의 URL은 사용하지 않는다.
+        if "logs/" in feed:
+            today = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date()
+            for day in (today, today - timedelta(days=1)):
+                try:
+                    feed += "\n" + read_url(FEED.rsplit("/", 1)[0] + f"/logs/{day}.md")
+                except (OSError, ValueError):
+                    pass
+        ids = candidate_ids(feed, now, limit=48)
         # 최근 글과 48시간 이내의 후보를 X에서 직접 읽는다. 오래된 목록도 최신 글은 다시 확인한다.
         if not ids:
             raise ValueError("No past posts")

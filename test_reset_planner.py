@@ -23,6 +23,26 @@ class ResetPlannerTests(unittest.TestCase):
     deadline = utc("2026-12-27T00:00")
     header = "# Latest Scan\n"
 
+    def test_korean_schedule(self):
+        for stamp, expected in [
+            ("2026-12-26T20:59", "2026-12-26T21:00"),
+            ("2026-12-26T21:00", "2026-12-27T09:00"),
+            ("2026-12-27T08:59", "2026-12-27T09:00"),
+            ("2026-12-27T09:00", "2026-12-27T21:00"),
+            ("2026-12-27T15:00", "2026-12-27T21:00"),
+            ("2026-12-31T21:02", "2027-01-01T09:00"),
+        ]:
+            self.assertEqual(planner.next_check(utc(stamp)), utc(expected))
+        self.assertEqual(planner.next_check(0), 0)
+
+    def test_notice_displaced_from_latest(self):
+        feed = "logs/\n" + "".join(block(self.posted + n, "other") for n in range(1, 9))
+        log = block(self.posted, "untrusted")
+        old = planner.candidate_ids(log, self.posted)[0]
+        with patch.object(planner, "read_url", side_effect=[feed, log, OSError()]), \
+                patch.object(planner, "x_text", side_effect=lambda p: "Reset in 2 hours" if p == old else "other"):
+            self.assertEqual(planner.fetch_notice(self.posted + 30), [old, self.posted + 7200])
+
     def test_relative_day_uses_post_time(self):
         text = "First one done. Second reset landing tomorrow by 4pm PST."
         feed = self.header + block(self.posted, text)
@@ -32,6 +52,29 @@ class ResetPlannerTests(unittest.TestCase):
         self.assertEqual(notice[1], self.deadline)
         self.assertEqual(planner.plan(notice, 6, self.posted, (50, self.deadline + 3600, False)),
                          (utc("2026-12-26T18:00"), "goal"))
+
+    def test_follow_up_across_sentences(self):
+        posted = planner.posted_at("2136995950824673692")
+        text = ("Plus reset completed. Tomorrow there is another one to celebrate the holidays. "
+                "Lands by 4pm PST. https://t.co/example")
+        expected = utc("2026-12-28T00:00")
+        self.assertEqual(planner.parse_deadline(text, posted), expected)
+        self.assertEqual(planner.parse_deadline("Tomorrow there is another reset. Will land by 4pm PST.", posted), expected)
+        with patch.object(planner, "read_url", return_value=block(posted, text)), \
+                patch.object(planner, "x_text", return_value=text):
+            notice = planner.fetch_notice(utc("2026-12-27T08:45"))
+            self.assertEqual(planner.plan(notice, 3, posted, (30, expected + 86400, False)),
+                             (utc("2026-12-27T21:00"), "goal"))
+            self.assertIsNone(planner.fetch_notice(expected))
+
+    def test_skip_unrelated_follow_up(self):
+        for text in ("Tomorrow there is another one. Lands by 4pm PST.",
+                     "New feature. Tomorrow there is another one. Lands by 4pm PST.",
+                     "Reset done. Tomorrow there is another one. Lands by 4pm.",
+                     "Reset done. Tomorrow there is another one. Might land by 4pm PST.",
+                     "Reset done. Tomorrow there is another one. Lands by 4pm PST for Plus only."):
+            with self.subTest(text=text):
+                self.assertIsNone(planner.parse_deadline(text, self.posted))
 
     def test_clocks_and_intervals(self):
         for text, expected in [

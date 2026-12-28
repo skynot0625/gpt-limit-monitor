@@ -2,7 +2,7 @@
 
 [한국어 설치 및 사용 방법](README_KR.md) · [Original project by cyansky99](https://github.com/cyansky99/gpt-limit-monitor) · [MIT](LICENSE)
 
-This fork displays weekly usage, remaining percentage and the local reset time from the signed-in Windows Codex desktop app. It shows a planning target six hours before the weekly reset or an earlier Tibo forecast. No model calls or automatic spending.
+This fork displays weekly remaining percentages and local reset times from the signed-in Windows Codex desktop app and Antigravity CLI (`agy usage`). The monitor consumes no model tokens. The optional, separate Gemini review helper uses the signed-in Google account and consumes quota only when invoked.
 
 ## Install from source
 
@@ -11,16 +11,16 @@ In Windows PowerShell, with Git and a signed-in Codex desktop app:
 ~~~powershell
 git clone https://github.com/skynot0625/gpt-limit-monitor.git
 Set-Location gpt-limit-monitor
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+.\setup-gemini.cmd
 ~~~
 
-The installer finds the Codex Python runtime or 64-bit Python 3.10+ with Tk. No pip dependencies are needed. The standalone Windows x64 ZIP includes its own runtime. Run the installer beside the ZIP and its checksum, or inside the extracted folder. The installer copies the application to the current user’s LocalAppData and adds a sign-in shortcut. Quit the monitor before an update or removal. Use uninstall.ps1 to remove this installation.
+Quit any running monitor before updating. Setup finds the Codex Python runtime or 64-bit Python 3.10+ with Tk, installs Google Antigravity CLI via WinGet if missing, registers a Windows sign-in shortcut, and appends optional review guidance to the user's Codex AGENTS.md once. A new dual installation starts collapsed with a three-hour planning margin. Run `agy login` in a new terminal if needed. For the widget only, use `install.ps1` instead. Uninstalling the widget leaves the Google CLI and the Codex guidance intact.
 
 ## Use
 
 Click to collapse or expand, double-click to restore the default position, drag to move and right-click for settings. The filled bar represents quota left and the marker shows time until the scheduled reset. The right-click menu shows exact usage, reset time and the weekly target. Forecasts do not change the bar.
 
-By default each refresh checks recent links from a [public archive](https://github.com/PengZoneLab/thsottiaux-Tibo-x-monitor) against X oEmbed. Checks may lag or miss posts. They can be disabled under Tibo reset forecast. Only explicit timing is recognized. A question mark indicates a previous estimate awaiting verification. The optional GPT_LIMIT_MONITOR_X_BEARER_TOKEN environment variable opts into the potentially billable X Recent Search API. No key is bundled or required.
+Usage refreshes every three minutes by default. At 06:00 and 18:00 Korea time the widget checks public indexes for posts about Codex and Antigravity resets and verifies authors and content with X oEmbed. Checks may lag or miss posts. An explicit Tibo forecast can move the Codex planning target. Gemini news is shown as unread and never overrides the account reset time. Each source can be disabled in its own submenu. The optional GPT_LIMIT_MONITOR_X_BEARER_TOKEN environment variable opts into the potentially billable X Recent Search API for Tibo. No key is bundled or required.
 
 ## Checks
 

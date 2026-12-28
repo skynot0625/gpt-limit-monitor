@@ -25,7 +25,7 @@ if (Test-Path -LiteralPath $link) {
     }
 }
 foreach ($file in @('GPT-Limit-Monitor.exe','limit-monitor.pyw','reset_planner.py','settings.json','settings.json.tmp',
-                    'VERSION','LICENSE','README_KR.md','THIRD_PARTY.txt','uninstall.ps1','.monitor-install')) {
+                    'antigravity_monitor.py','gemini_review.py','VERSION','LICENSE','README_KR.md','THIRD_PARTY.txt','uninstall.ps1','.monitor-install')) {
     $path = Join-Path $root $file
     if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
 }

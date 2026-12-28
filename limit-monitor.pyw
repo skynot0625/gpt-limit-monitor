@@ -19,12 +19,14 @@ from functools import lru_cache
 from time import perf_counter
 
 import reset_planner as planner
+import antigravity_monitor as ag
 
 HERE = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
 SETTINGS = os.path.join(HERE, "settings.json")
 TITLE = "GPT 한도 모니터"
 DEFAULTS = {"interval_min": 3, "theme": "auto", "lang": "auto", "topmost": True, "folded": False,
-            "weekly_only": True, "follow": True, "margin": 6, "notice": None, "ignored": "",
+            "ag_follow": True, "ag_checked": 0, "ag_post": "", "ag_seen": "",
+            "weekly_only": True, "follow": True, "margin": 6, "notice": None, "ignored": "", "x_checked": 0,
             "week_only": False,   # 5시간 한도가 없는 계정(Pro 등)인가. 읽을 때마다 알아서 바뀌고, 다음에 켤 때 처음부터 한 줄로 뜨게 적어 둔다
             "pos": None}   # pos: [모니터 영역 넷, 가까운 모서리, 그 모서리에서 떨어진 거리 둘(배율 100% 기준)]
 INTERVALS = (1, 3, 5, 10, 30)
@@ -39,7 +41,7 @@ ANIM_MS = 150         # 접고 펼 때 움직이는 시간. 0이면 움직이지
 G = dict(w=280, h=172, pad_x=16, pad_top=12, head=22, base=18, head_bar=6, bar=14, bar_r=4, bar_cap=8, cap=14,
          sep=18, badge=18, badge_pad=6, tick=2, tick_over=4, tick_halo=1,
          fs_name=14, fs_num=20, fs_pct=12, fs_cap=12, fs_badge=12,
-         f_w=216, f_h=58, f_pad_x=12, f_pad_y=10, f_row=16, f_gap=6, f_lab=36, f_bar=112, f_num=44,
+         f_w=238, f_h=58, f_pad_x=12, f_pad_y=10, f_row=16, f_gap=6, f_lab=58, f_bar=112, f_num=44,
          f_bar_h=10, f_bar_r=3, f_tick_over=3, f_badge_pad=4, fs_f_name=12, fs_f_num=13, fs_f_badge=11)
 COLOR = {
     "lt": dict(win="#ffffff", edge="#d3d9d6", tx="#17201c", sub="#46514b", trk="#e3e7e5", neu="#838f8a",
@@ -76,7 +78,8 @@ TEXT = {
     "topmost": ("항상 위에 두기", "Always on top"), "quit": ("끝내기", "Quit"),
     "weekly_only": ("주간만 표시", "Weekly only"),
     "tibo": ("티보 리셋 예고", "Tibo reset forecast"),
-    "follow": ("새로 읽을 때마다 X 원문 확인", "Check posts on X on every refresh"),
+    "follow": ("매일 오전 6시 · 오후 6시 X 확인 (한국 시간)", "Check X daily at 06:00 and 18:00 KST"),
+    "check_now": ("지금 X 원문 확인", "Check X now"),
     "unavailable": ("X 확인 실패 · 기존 목표는 이전 값", "X unavailable · previous target retained"),
     "checked": ("X 원문 확인 {}", "Checked X {}"),
     "checking": ("X 확인 중…", "Checking X…"),
@@ -88,9 +91,17 @@ TEXT = {
     "clear": ("이번 예고 숨기기", "Dismiss this forecast"),
     "margin": ("소진 목표 여유 시간", "Planning buffer"),
     "forecast": ("예고 시각 {} · 미확정", "Forecast {} · unconfirmed"),
-    "goal": ("티보 목표", "Tibo goal"), "past": ("목표 지남", "Past goal"),
+    "tibo_reset": ("티보 리셋", "Tibo reset"),
+    "goal": ("소진 목표", "Target"), "past": ("목표 지남", "Past goal"),
     "custom": ("직접 설정", "Manual"),
-    "weekly_goal": ("주간 목표", "Week goal"),
+    "weekly_goal": ("Codex 목표", "Codex goal"),
+    "ag_goal": ("Gemini 목표", "Gemini goal"),
+    "ag_post": ("Gemini 리셋 소식", "Gemini reset news"),
+    "ag_new": ("새 글", "New"),
+    "ag_seen": ("확인한 글로 표시", "Mark as read"),
+    "ag_error": ("Gemini 한도 조회 실패 · agy 로그인 확인", "Gemini unavailable · check agy login"),
+    "ag_network": ("X 확인 실패 · 재시도 예정", "X unavailable · retry scheduled"),
+    "ag_empty": ("최근 확인한 리셋 관련 글 없음", "No recent reset posts found"),
     "usage": ("주간 사용 {:.1f}% · 잔여 {:.1f}%", "Used {:.1f}% · Left {:.1f}%"),
     "weekly_reset": ("주간 초기화 {}", "Weekly reset {}"),
     "weekly_plan": ("주간 소진 목표 {}", "Weekly target {}"),
@@ -437,6 +448,9 @@ def load_settings(path):
     ok = {"interval_min": lambda v: type(v) is int and 1 <= v <= 240, "theme": lambda v: v in ("auto", "lt", "dk"),
           "weekly_only": lambda v: type(v) is bool, "follow": lambda v: type(v) is bool,
           "margin": lambda v: type(v) is int and v in planner.MARGINS, "notice": planner.valid_notice,
+          "x_checked": lambda v: type(v) is int and 0 <= v <= time.time(),
+          "ag_checked": lambda v: type(v) is int and 0 <= v <= time.time(),
+          "ag_follow": lambda v: type(v) is bool, "ag_post": ag.valid_post, "ag_seen": ag.valid_post,
           "ignored": lambda v: isinstance(v, str) and len(v) == 19 and v.isascii() and v.isdigit(),
           "lang": lambda v: v in ["auto"] + [k for k, _ in LANGS],
           "topmost": lambda v: type(v) is bool, "folded": lambda v: type(v) is bool, "week_only": lambda v: type(v) is bool,
@@ -452,8 +466,14 @@ class App:
         self.set = load_settings(settings_path)
         self.data = self.read_at = self.error = None
         self.reading, self.next_read, self.q = False, 0, queue.Queue()
-        self.checking, self.checked, self.next_check = False, None, 0
+        self.checking, self.checked = False, self.set["x_checked"]
+        self.next_check = planner.next_check(self.checked)
         self.archive_error, self.notices = False, queue.Queue()
+        self.ag_quota = self.ag_at = None
+        self.ag_busy, self.ag_failed, self.ag_due = False, False, 0
+        self.ag_scanning, self.ag_net_error = False, False
+        self.ag_next = planner.next_check(self.set["ag_checked"])
+        self.ag_queue = queue.Queue()
         self.job = self.fails = 0
         self.clock_back = False
         self.shown = self.drag = self.go = None      # go: 접고 펴는 움직임 [처음 정도, 끝 정도, 시작한 때, 걸리는 시간]
@@ -535,6 +555,8 @@ class App:
         if one:                                      # 한 줄만큼 낮춘다
             m["h"] -= m["head"] + m["head_bar"] + m["bar"] + m["bar_cap"] + m["cap"] + m["sep"]
             m["f_h"] -= m["f_row"] + m["f_gap"]
+        m["h"] += m["head"] + m["head_bar"] + m["bar"] + m["bar_cap"] + m["cap"] + m["sep"]
+        m["f_h"] += m["f_row"] + m["f_gap"]
         self.base_heights = m["h"], m["f_h"]
         self.layout(time.time())
         fam = set(tkfont.families(self.root))
@@ -559,7 +581,8 @@ class App:
     def layout(self, now):
         week = (self.data or {}).get(10080)
         self.goal, self.goal_kind = planner.plan(self.set["notice"], self.set["margin"], now, week)
-        extra = round(22 * self.s) if self.goal is not None else 0
+        rows = len(self.timer_rows(now))
+        extra = rows * round(22 * self.s)
         self.m["h"], self.m["f_h"] = (height + extra for height in self.base_heights)
 
     def size(self):
@@ -771,6 +794,7 @@ class App:
         notice = s["notice"]
         sub = [(t("follow"), do(self.apply, "follow", not s["follow"]), s["follow"])]
         if s["follow"]:
+            sub.append((t("check_now"), do(self.check_archive) if not self.checking else None, False))
             if self.checking:
                 sub.append((t("checking"), None, False))
             elif self.archive_error:
@@ -787,10 +811,34 @@ class App:
                 (t("manual"), do(self.enter_notice), False)]
         if notice:
             sub.append((t("clear"), do(self.dismiss_notice), False))
-        items += [(t("refresh"), do(self.start_read), False),
+        google = [(t("follow"), do(self.apply, "ag_follow", not s["ag_follow"]), s["ag_follow"])]
+        if self.ag_failed:
+            google.append((t("ag_error"), None, False))
+        if self.ag_quota:
+            pct, stamp = self.ag_quota
+            google += [(t("usage").format(100 - pct, pct), None, False),
+                       (t("read_at").format(clock(self.ag_at, self.lang())), None, False),
+                       (t("weekly_reset").format(time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp))), None, False)]
+        if s["ag_follow"]:
+            google += [None, (t("check_now"), None if self.ag_scanning else do(self.ag_start, True), False)]
+            if self.ag_scanning or self.ag_net_error:
+                google.append((t("checking" if self.ag_scanning else "ag_network"), None, False))
+            if s["ag_checked"]:
+                google.append((t("checked").format(clock(s["ag_checked"], self.lang())), None, False))
+            if s["ag_post"]:
+                google.append((t("source") + " · @" + s["ag_post"].split("/")[3],
+                               do(webbrowser.open, s["ag_post"]), False))
+                if s["ag_post"].rsplit("/", 1)[-1] > s["ag_seen"].rsplit("/", 1)[-1]:
+                    google.append((t("ag_seen"), do(self.apply, "ag_seen", s["ag_post"]), False))
+            elif s["ag_checked"] and not self.ag_net_error:
+                google.append((t("ag_empty"), None, False))
+        for author in ("_mohansolo", "antigravity"):
+            google.append(("@" + author, do(webbrowser.open, "https://x.com/" + author), False))
+        items += [(t("refresh"), do(self.refresh_all), False),
                   (t("unfold" if s["folded"] else "fold"), do(self.toggle), False), None,
                   (t("weekly_only"), do(self.apply, "weekly_only", not self.weekly), self.weekly),
                   (t("tibo"), sub, False),
+                  ("Antigravity · Gemini", google, False),
                   (t("every"), [pick("interval_min", n, t("min").format(n)) for n in INTERVALS], False),
                   (t("theme"), [pick("theme", v, t(v)) for v in ("auto", "lt", "dk")], False),
                   (t("lang"), [pick("lang", "auto", t("auto"))] + [pick("lang", v, n) for v, n in LANGS], False),
@@ -818,8 +866,15 @@ class App:
 
     def apply(self, key, value):
         self.set[key] = value
+        if key == "ag_follow":
+            self.ag_next = self.set["ag_checked"] = 0
+            if value:
+                self.ag_start(True)
+        if key == "interval_min":
+            self.ag_due = min(self.ag_due, time.time() + value * 60)
         if key == "follow":
             self.next_check = 0
+            self.set["x_checked"] = self.checked = 0
             if not value and self.set["notice"] and self.set["notice"][0]:
                 self.set["notice"] = None
             self.check_archive()
@@ -860,7 +915,7 @@ class App:
         if not self.set["follow"] or self.checking:
             return
         self.checking = True
-        self.next_check = time.time() + planner.POLL_SEC
+        self.check_started = int(time.time())
 
         def work(current=self.set["notice"]):
             try:
@@ -876,22 +931,29 @@ class App:
         except queue.Empty:
             self.root.after(200, self.collect_notice)
             return
-        self.checking, self.checked = False, time.time()
+        self.checking = False
         current = self.set["notice"]
         if not self.set["follow"]:
             return
-        if (notice and notice[1] > self.checked
+        now = time.time()
+        if self.archive_error:
+            self.next_check = min(now + planner.RETRY_SEC, planner.next_check(now))
+            self.draw()
+            return
+        self.set["x_checked"] = self.checked = self.check_started
+        self.next_check = planner.next_check(self.checked)
+        if (notice and notice[1] > now
                 and notice[0] > self.set["ignored"]
                 and (not current or (current[0] and notice[0] >= current[0])) and notice != current):
             self.apply("notice", notice)
-        elif not self.archive_error and not notice and current and current[0]:
+        elif not notice and current and current[0]:
             self.apply("notice", None)
         else:
+            self.save()
             self.draw()
 
     # ── 읽기 ──
     def start_read(self):
-        self.check_archive()
         if self.reading:
             return
         self.reading, self.job, self.began = True, self.job + 1, time.monotonic()
@@ -952,13 +1014,83 @@ class App:
         passed = any(v and not v[2] and now > v[1] + RESET_GRACE for v in self.data.values())
         return passed or now > self.read_at + self.set["interval_min"] * 60 + GRACE_SEC
 
+    def refresh_all(self):
+        self.start_read()
+        self.ag_start(False)
+
+    def ag_start(self, news):
+        if news:
+            if self.ag_scanning or not self.set["ag_follow"]:
+                return
+            self.ag_scanning = True
+        else:
+            if self.ag_busy:
+                return
+            self.ag_busy = True
+        started, old = int(time.time()), self.set["ag_post"]
+
+        def run():
+            try:
+                data = ag.find_post(started, old) if news else ag.usage()
+            except Exception:
+                data = None
+            self.ag_queue.put((news, started, data))
+        threading.Thread(target=run, daemon=True).start()
+
+    def ag_poll(self, now):
+        while True:
+            try:
+                news, started, data = self.ag_queue.get_nowait()
+            except queue.Empty:
+                break
+            if news:
+                self.ag_scanning = False
+                if not self.set["ag_follow"]:
+                    continue
+                self.ag_net_error = data is None
+                if self.ag_net_error:
+                    self.ag_next = min(now + planner.RETRY_SEC, planner.next_check(now))
+                else:
+                    if (data and not self.set["ag_checked"] and not self.set["ag_seen"]
+                            and planner.posted_at(data.rsplit("/", 1)[1]) < started - 86400):
+                        self.set["ag_seen"] = data
+                    self.set.update(ag_checked=started, ag_post=data)
+                    self.ag_next = planner.next_check(started)
+                    self.save()
+            else:
+                self.ag_busy, self.ag_failed = False, data is None
+                self.ag_due = now + self.set["interval_min"] * 60
+                if data is not None:
+                    self.ag_quota, self.ag_at = data, now
+                    if data[1] > now:
+                        self.ag_due = min(self.ag_due, data[1] + 3)
+        if now >= self.ag_due or self.ag_due > now + self.set["interval_min"] * 60:
+            self.ag_start(False)
+        if self.set["ag_follow"] and (now >= self.ag_next or self.ag_next > now + 43200):
+            self.ag_start(True)
+
+    def ag_fresh(self, now):
+        return (self.ag_quota and not self.ag_failed and self.ag_quota[1] > now
+                and 0 <= now - self.ag_at < self.set["interval_min"] * 60 + GRACE_SEC)
+
+    def ag_item(self, now):
+        if not self.ag_fresh(now):
+            label = self.t("failed" if self.ag_failed or self.ag_quota else "reading")
+            return item("Gemini", "stale", "–", None, 0, [(label, False)])
+        pct, reset = self.ag_quota
+        remain = min(100., (reset - now) / 6048)
+        stamp = time.strftime("%m/%d %H:%M", time.localtime(reset))
+        return item("Gemini", "short" if pct < 10 else "gemini", str(round(pct)), remain, pct,
+                    [(self.t("week_cap").format(100 - pct, stamp), False)])
+
     def tick(self):
         self.root.after(5000, self.tick)             # 아래에서 무슨 일이 있어도 다음 차례는 온다
         now = time.time()
+        self.ag_poll(now)
         if self.set["notice"] and now >= self.set["notice"][1]:
             self.dismiss_notice()
             self.start_read()
-        if self.set["follow"] and (now >= self.next_check or self.next_check > now + planner.POLL_SEC):
+        if self.set["follow"] and (now >= self.next_check or self.next_check > now + 12 * 3600):
             self.check_archive()
         if self.read_at and now < self.read_at - 5 and not self.clock_back:
             self.clock_back, self.next_read = True, 0   # 시계가 뒤로 갔다. 새로 읽을 때까지 옛 값으로 본다
@@ -981,9 +1113,13 @@ class App:
         view = view or make_view(self.data, self.read_at, now, self.stale(now), bool(self.error), self.lang())
         if self.weekly:
             view = view[-1:]
+        view[-1]["name"] = "Codex"
+        if len(view) > 1:
+            view[0]["name"] = "GPT 5h"
+        view.append(self.ag_item(now))
         th, folded, v = self.theme(), self.set["folded"], self.value()
-        goal = self.goal_text(now) if self.goal is not None else None
-        key = (repr(view), th, folded, self.s, v, goal)
+        timers = self.timer_rows(now)
+        key = (repr(view), th, folded, self.s, v, timers)
         if key == self.shown:
             return
         if self.shown and self.shown[1] != th:
@@ -1005,20 +1141,34 @@ class App:
             _, vx, vy = self.v
             w = round(m["f_w"] + (m["w"] - m["f_w"]) * vx)
             h = round(m["f_h"] + (m["h"] - m["f_h"]) * vy)
-        if goal:
+        for i, (label, remaining, color) in enumerate(reversed(timers)):
             x = m["f_pad_x"] if folded else m["pad_x"]
-            top = self.mid(h - round(26 * self.s), m["f_row"], "fs_cap", 600)
-            self.text(x, top, goal[0], "fs_cap", 600, self.c["sub"])
-            self.text(w - x, top, goal[1], "fs_cap", 600, self.c[goal[2]], "ne")
+            y = h - round(26 * self.s) - i * round(22 * self.s)
+            top = self.mid(y, m["f_row"], "fs_cap", 600)
+            self.text(x, top, label, "fs_cap", 600, self.c["sub"])
+            self.text(w - x, top, remaining, "fs_cap", 600, self.c[color], "ne")
         if v is not None:
             self.frame(w, h)
 
-    def goal_text(self, now):
-        label = self.t(self.goal_kind)
-        if self.goal_kind == "goal" and (self.archive_error or not self.checked):
+    def timer_rows(self, now):
+        rows = []
+        if self.goal is not None:
+            if self.goal_kind == "goal":
+                rows.append(self.timer_text("tibo_reset", self.set["notice"][1], now))
+            rows.append(self.timer_text(self.goal_kind, self.goal, now))
+        if self.ag_fresh(now) and self.ag_quota[0] > 0:
+            rows.append(self.timer_text("ag_goal", self.ag_quota[1] - self.set["margin"] * 3600, now))
+        url = self.set["ag_post"]
+        if self.set["ag_follow"] and url and url.rsplit("/", 1)[-1] > self.set["ag_seen"].rsplit("/", 1)[-1]:
+            rows.append((self.t("ag_post"), self.t("ag_new"), "bluetx"))
+        return tuple(rows)
+
+    def timer_text(self, kind, stamp, now):
+        label = self.t(kind)
+        if kind in ("goal", "tibo_reset") and (self.archive_error or not self.checked):
             label += "?"
-        label += time.strftime(" %m/%d %H:%M", time.localtime(self.goal))
-        seconds = self.goal - now
+        label += time.strftime(" %m/%d %H:%M", time.localtime(stamp))
+        seconds = stamp - now
         if seconds <= 0:
             return label, self.t("past"), "redtx"
         minutes = int(seconds // 60)
@@ -1042,6 +1192,8 @@ class App:
             return c["off"], c["offtx"], c["offtx"], c["tx"], c["sub"]
         if st == "stale":
             return c["off"], c["offtx"], c["offtx"], c["offtx"], c["offtx"]
+        if st == "gemini":
+            return c["blue"], c["bluetx"], c["bluetx"], c["tx"], c["sub"]
         if st == "short":
             return c["red"], c["redtx"], c["redtx"], c["tx"], c["sub"]
         if st == "waste":

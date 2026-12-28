@@ -43,7 +43,7 @@ try {
         $src = $stage
     }
     if (!(Get-AppxPackage -Name OpenAI.Codex)) { throw 'Install Codex for Windows and sign in first.' }
-    $files = @('VERSION','LICENSE','README_KR.md','uninstall.ps1','limit-monitor.pyw','reset_planner.py')
+    $files = @('VERSION','LICENSE','README_KR.md','uninstall.ps1','limit-monitor.pyw','reset_planner.py','antigravity_monitor.py','gemini_review.py')
     $standalone = Test-Path -LiteralPath (Join-Path $src $exe) -PathType Leaf
     if ($standalone) {
         $files += @($exe, 'THIRD_PARTY.txt')
